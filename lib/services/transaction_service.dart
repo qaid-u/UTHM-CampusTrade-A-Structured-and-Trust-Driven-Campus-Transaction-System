@@ -177,6 +177,8 @@ class TransactionService {
         .collection('offers')
         .where('itemId', isEqualTo: itemId)
         .where('status', isEqualTo: 'pending')
+        // Rules only allow listing the caller's own offers.
+        .where('sellerId', isEqualTo: actionUserId)
         .get();
 
     // Parallel fetch of other offers' messages
@@ -325,10 +327,11 @@ class TransactionService {
             title: "Offer Rejected",
             body: "Your offer for $itemTitle was rejected.",
             type: 'offer_rejected',
-            relatedId: offerId,
+            // Their own offer: rules require sender and recipient to share it.
+            relatedId: otherOfferDoc.id,
             relatedType: 'transaction',
             route: 'transaction',
-            transactionId: offerId,
+            transactionId: otherOfferDoc.id,
           ),
         );
       }
@@ -399,9 +402,16 @@ class TransactionService {
     // Sync to Item
     final itemRef = _firestore.collection('items').doc(itemId);
     if (status == TransactionStatus.completed) {
-      batch.update(itemRef, {'status': 'completed'});
+      // transactionId lets the rules verify a buyer's item update.
+      batch.update(itemRef, {
+        'status': 'completed',
+        'transactionId': transactionId,
+      });
     } else if (status == TransactionStatus.cancelled) {
-      batch.update(itemRef, {'status': 'available'});
+      batch.update(itemRef, {
+        'status': 'available',
+        'transactionId': transactionId,
+      });
     } else if (status == TransactionStatus.accepted) {
       batch.update(itemRef, {'status': 'sold'});
     }
