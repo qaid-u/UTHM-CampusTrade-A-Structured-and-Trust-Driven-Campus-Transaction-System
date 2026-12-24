@@ -129,6 +129,9 @@ class ChatService {
 
     final roomRef = _db.collection('chatRooms').doc(roomId);
     final roomDoc = await roomRef.get();
+    // A deleted chat cannot be recreated by a status message; skip it so the
+    // transaction step that triggered it still succeeds.
+    if (!roomDoc.exists && type != 'text') return;
     final participants = List<String>.from(
       roomDoc.data()?['participantIds'] ?? const <String>[],
     );

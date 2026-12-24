@@ -1,9 +1,28 @@
 rules_version = '2';
 
+// Least privilege for the operations the app performs. Checks that need
+// server-side truth (premium, trust score) cannot be enforced here.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() {
       return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function docData(collection, id) {
+      return get(/databases/$(database)/documents/$(collection)/$(id)).data;
+    }
+
+    function changed() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // Works for documents with buyerId/sellerId (offers, transactions, rooms).
+    function isParty(data) {
+      return uid() == data.buyerId || uid() == data.sellerId;
     }
 
     function validNotificationType(type) {
@@ -22,67 +41,264 @@ service cloud.firestore {
       ].hasAny([type]);
     }
 
-    // User profiles are readable by signed-in users for marketplace identity.
-    // App-side flows also update profile, subscription, token, and trust fields.
     match /users/{userId} {
       allow read: if signedIn();
-      allow create, update, delete: if signedIn();
+      allow create: if signedIn() && uid() == userId
+        && request.resource.data.uid == userId;
+      // The owner includes premium fields (mock payment is client-side).
+      allow update: if signedIn() && (
+        (uid() == userId
+          && !changed().hasAny(['uid', 'studentId', 'email', 'createdAt']))
+        // Another user may only refresh review-derived reputation fields.
+        || (uid() != userId
+          && changed().hasOnly(['rating', 'totalReviews', 'trustScore', 'updatedAt'])
+          && request.resource.data.rating is number
+          && request.resource.data.rating >= 0
+          && request.resource.data.rating <= 5
+          && request.resource.data.totalReviews is int
+          && request.resource.data.totalReviews >= 0
+          && request.resource.data.trustScore is number
+          && request.resource.data.trustScore >= 0
+          && request.resource.data.trustScore <= 100)
+      );
+      allow delete: if false;
     }
 
-    // Marketplace listings are created and managed by authenticated users.
-    // App-side flows update fields such as status, isBoosted, and boostedAt.
     match /items/{itemId} {
+      // The buyer closing or cancelling their own transaction, in the same
+      // batch that moves that transaction out of its active state.
+      function buyerClosesSale() {
+        let txId = request.resource.data.transactionId;
+        let before = docData('transactions', txId);
+        let after = getAfter(/databases/$(database)/documents/transactions/$(txId)).data;
+        return changed().hasOnly(['status', 'transactionId'])
+          && resource.data.status == 'sold'
+          && before.buyerId == uid()
+          && before.itemId == itemId
+          && !(before.status in ['completed', 'cancelled'])
+          && ((after.status == 'completed' && request.resource.data.status == 'completed')
+            || (after.status == 'cancelled' && request.resource.data.status == 'available'));
+      }
+
       allow read: if signedIn();
-      allow create, update, delete: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.sellerId == uid()
+        && request.resource.data.status == 'available';
+      allow update: if signedIn() && (
+        (resource.data.sellerId == uid()
+          && !changed().hasAny(['sellerId', 'createdAt']))
+        || buyerClosesSale()
+      );
+      allow delete: if signedIn() && resource.data.sellerId == uid();
     }
 
-    // Offers and transactions are fully controlled by the app UI/services.
     match /offers/{offerId} {
-      allow read, create, update, delete: if signedIn();
+      // resource == null: the app looks up ids that may not be offers.
+      allow get: if signedIn() && (resource == null || isParty(resource.data));
+      allow list: if signedIn() && isParty(resource.data);
+      allow create: if signedIn()
+        && request.resource.data.id == offerId
+        && request.resource.data.buyerId == uid()
+        && request.resource.data.sellerId != uid()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.price is number
+        && request.resource.data.price > 0
+        && docData('items', request.resource.data.itemId).sellerId
+          == request.resource.data.sellerId
+        && docData('items', request.resource.data.itemId).status == 'available'
+        && docData('chatRooms', request.resource.data.roomId).buyerId == uid()
+        && docData('chatRooms', request.resource.data.roomId).sellerId
+          == request.resource.data.sellerId
+        && docData('chatRooms', request.resource.data.roomId).itemId
+          == request.resource.data.itemId;
+      allow update: if signedIn()
+        && changed().hasOnly(['status', 'updatedAt'])
+        && resource.data.status == 'pending'
+        && ((uid() == resource.data.sellerId
+              && request.resource.data.status in ['accepted', 'rejected', 'countered'])
+          || (uid() == resource.data.buyerId
+              && request.resource.data.status == 'cancelled'));
+      allow delete: if false;
     }
 
     match /transactions/{transactionId} {
-      allow read, create, update, delete: if signedIn();
+      function isBuyer() {
+        return uid() == resource.data.buyerId;
+      }
+
+      function touches(keys) {
+        return changed().hasAny(keys);
+      }
+
+      function validStatusChange() {
+        let status = request.resource.data.status;
+        return !touches(['status'])
+          || (status == 'meetup_pending'
+              && resource.data.status == 'accepted'
+              && request.resource.data.buyerMeetupConfirmed == true
+              && request.resource.data.sellerMeetupConfirmed == true)
+          || (status == 'completed' && isBuyer()
+              && resource.data.paymentVerified == true)
+          || (status == 'cancelled'
+              && request.resource.data.cancelledBy == uid());
+      }
+
+      // Nobody confirms for the other side, and moving the meetup point
+      // clears the other side's confirmation.
+      function validMeetup() {
+        let after = request.resource.data;
+        return (!touches(['buyerMeetupConfirmed']) || isBuyer()
+                || after.buyerMeetupConfirmed == false)
+          && (!touches(['sellerMeetupConfirmed']) || !isBuyer()
+                || after.sellerMeetupConfirmed == false)
+          && (!touches(['meetupLocation', 'meetupLatitude', 'meetupLongitude'])
+                || (isBuyer() && after.sellerMeetupConfirmed == false)
+                || (!isBuyer() && after.buyerMeetupConfirmed == false));
+      }
+
+      allow get: if signedIn() && (resource == null || isParty(resource.data));
+      allow list: if signedIn()
+        && (isParty(resource.data) || uid() in resource.data.participants);
+      // Only the seller accepting a real offer creates its transaction.
+      allow create: if signedIn()
+        && request.resource.data.transactionId == transactionId
+        && request.resource.data.sellerId == uid()
+        && request.resource.data.participants
+          == [request.resource.data.buyerId, uid()]
+        && request.resource.data.status == 'accepted'
+        && request.resource.data.buyerMeetupConfirmed == false
+        && request.resource.data.sellerMeetupConfirmed == false
+        && request.resource.data.receiptUploaded == false
+        && request.resource.data.paymentVerified == false
+        && docData('offers', transactionId).sellerId == uid()
+        && docData('offers', transactionId).buyerId == request.resource.data.buyerId
+        && docData('offers', transactionId).itemId == request.resource.data.itemId
+        && docData('offers', transactionId).price == request.resource.data.finalPrice
+        && getAfter(/databases/$(database)/documents/offers/$(transactionId)).data.status
+          == 'accepted';
+      allow update: if signedIn()
+        && isParty(resource.data)
+        && !(resource.data.status in ['completed', 'cancelled'])
+        && changed().hasOnly([
+          'status', 'updatedAt', 'cancelledBy', 'cancelledReason', 'completedAt',
+          'meetupLocation', 'meetupLatitude', 'meetupLongitude',
+          'buyerMeetupConfirmed', 'sellerMeetupConfirmed',
+          'receiptUploaded', 'receiptUrl', 'paymentVerified', 'verifiedAt'
+        ])
+        && validStatusChange()
+        && validMeetup()
+        && (!touches(['cancelledBy', 'cancelledReason'])
+          || request.resource.data.status == 'cancelled')
+        && (!touches(['completedAt']) || request.resource.data.status == 'completed')
+        && (!touches(['receiptUploaded', 'receiptUrl'])
+          || (isBuyer() && resource.data.status == 'meetup_pending'))
+        && (!touches(['paymentVerified', 'verifiedAt'])
+          || (!isBuyer() && resource.data.receiptUploaded == true));
+      allow delete: if false;
     }
 
-    // Chat rooms and messages are created/updated from the application.
     match /chatRooms/{roomId} {
-      allow read, create, update, delete: if signedIn();
+      function inRoom(data) {
+        return isParty(data) || uid() in data.participantIds;
+      }
+
+      // resource == null: the app checks for a room before creating it.
+      allow get: if signedIn() && (resource == null || inRoom(resource.data));
+      allow list: if signedIn() && inRoom(resource.data);
+      allow create: if signedIn()
+        && request.resource.data.roomId == roomId
+        && isParty(request.resource.data)
+        && request.resource.data.buyerId != request.resource.data.sellerId
+        && request.resource.data.participantIds
+          == [request.resource.data.buyerId, request.resource.data.sellerId]
+        && roomId.split('_').hasAll(request.resource.data.participantIds)
+        && (!exists(/databases/$(database)/documents/items/$(request.resource.data.itemId))
+          || docData('items', request.resource.data.itemId).sellerId
+            == request.resource.data.sellerId);
+      // The dotted keys are literal field names written by set(merge: true).
+      allow update: if signedIn()
+        && inRoom(resource.data)
+        && changed().hasOnly([
+          'itemTitle', 'itemThumbnail', 'lastMessage', 'lastMessageType',
+          'lastSenderId', 'updatedAt', 'latestOfferId', 'transactionId',
+          'unreadCounts',
+          'unreadCounts.' + resource.data.buyerId,
+          'unreadCounts.' + resource.data.sellerId
+        ]);
+      // "Delete chat" removes the room and its messages for both sides.
+      allow delete: if signedIn() && inRoom(resource.data);
 
       match /messages/{messageId} {
-        allow read, create, update, delete: if signedIn();
+        function room() {
+          return docData('chatRooms', roomId);
+        }
+
+        allow read, delete: if signedIn() && inRoom(room());
+        allow create: if signedIn()
+          && inRoom(room())
+          && request.resource.data.id == messageId
+          && request.resource.data.senderId == uid();
+        // Only the offer card status changes after sending.
+        allow update: if signedIn()
+          && changed().hasOnly(['offerStatus'])
+          && ((uid() == room().sellerId
+                && request.resource.data.offerStatus in ['accepted', 'rejected', 'countered'])
+            || (uid() == room().buyerId
+                && request.resource.data.offerStatus == 'cancelled'));
       }
     }
 
-    // Reviews stay anonymous and write-once:
-    // document ID format is {transactionId}_{reviewerId}.
+    // Anonymous, write-once; document ID is {transactionId}_{reviewerId}.
     match /reviews/{reviewId} {
       allow read: if signedIn();
       allow create: if signedIn()
-        && request.resource.data.reviewerId == request.auth.uid;
+        && request.resource.data.reviewerId == uid()
+        && reviewId == request.resource.data.transactionId + '_' + uid()
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && docData('transactions', request.resource.data.transactionId).status
+          == 'completed'
+        && isParty(docData('transactions', request.resource.data.transactionId))
+        && request.resource.data.revieweeId != uid()
+        && request.resource.data.revieweeId in
+          docData('transactions', request.resource.data.transactionId).participants;
       allow update, delete: if false;
     }
 
-    // Notifications and app config are used by client-side app flows.
     match /notifications/{notificationId} {
-      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      // Both sender and recipient belong to the chat or deal it refers to.
+      function linked(data) {
+        return isParty(data)
+          && (request.resource.data.userId == data.buyerId
+            || request.resource.data.userId == data.sellerId);
+      }
+
+      allow read: if signedIn() && resource.data.userId == uid();
       allow create: if signedIn()
         && request.resource.data.userId is string
         && request.resource.data.title is string
+        && request.resource.data.title.size() <= 200
         && request.resource.data.body is string
+        && request.resource.data.body.size() <= 200
         && request.resource.data.type is string
         && validNotificationType(request.resource.data.type)
-        && request.resource.data.isRead == false;
+        && request.resource.data.isRead == false
+        && (request.resource.data.userId == uid()
+          || (request.resource.data.route == 'chat'
+            && linked(docData('chatRooms', request.resource.data.relatedId)))
+          || (request.resource.data.route == 'transaction'
+            && linked(docData('offers', request.resource.data.relatedId))));
       allow update: if signedIn()
-        && resource.data.userId == request.auth.uid
-        && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['isRead', 'readAt']);
-      allow delete: if signedIn() && resource.data.userId == request.auth.uid;
+        && resource.data.userId == uid()
+        && changed().hasOnly(['isRead', 'readAt']);
+      allow delete: if signedIn() && resource.data.userId == uid();
     }
 
+    // Edited from the Firebase console only.
     match /config/{configId} {
       allow read: if signedIn();
-      allow create, update, delete: if signedIn();
+      allow write: if false;
     }
   }
 }

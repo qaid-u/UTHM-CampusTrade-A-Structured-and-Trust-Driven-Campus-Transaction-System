@@ -9,6 +9,7 @@ import 'services/app_config_service.dart';
 import 'services/auth_service.dart';
 import 'services/fcm_service.dart';
 import 'services/subscription_service.dart';
+import 'services/trust_score_service.dart';
 import 'theme/app_theme.dart';
 
 void main() async {
@@ -41,6 +42,12 @@ Future<void> _initializeOptionalServices() async {
   } catch (e) {
     debugPrint('Subscription init failed (non-fatal): $e');
   }
+
+  // Only the owner can count their transactions, so refresh them here.
+  final user = AuthService.instance.currentUser;
+  if (user != null) {
+    await TrustScoreService.instance.recalculateForUser(user.uid);
+  }
 }
 
 class CampusTradeApp extends StatelessWidget {
@@ -60,9 +67,14 @@ class CampusTradeApp extends StatelessWidget {
   }
 }
 
-class AuthGate extends StatelessWidget {
+class AuthGate extends StatefulWidget {
   const AuthGate({super.key});
 
+  @override
+  State<AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<AuthGate> {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder(
@@ -84,7 +96,11 @@ class AuthGate extends StatelessWidget {
                   const SizedBox(height: 16),
                   Text('Error: ${snapshot.error}'),
                   const SizedBox(height: 16),
-                  ElevatedButton(onPressed: () {}, child: const Text('Retry')),
+                  ElevatedButton(
+                    // Rebuilding subscribes to a fresh auth stream.
+                    onPressed: () => setState(() {}),
+                    child: const Text('Retry'),
+                  ),
                 ],
               ),
             ),

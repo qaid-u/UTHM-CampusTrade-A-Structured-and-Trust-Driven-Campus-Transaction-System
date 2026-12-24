@@ -3,113 +3,58 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // ============================================
-    // HELPER FUNCTIONS
-    // ============================================
-    
     function isAuthenticated() {
       return request.auth != null;
     }
 
-    // Check if file is an image
-    function isImage() {
-      return request.resource != null
-        && request.resource.contentType.matches('image/.*');
-    }
-
-    // Validate file size (in bytes)
-    function isValidSize(maxSizeMB) {
-      return request.resource != null
+    function canUploadImage(maxSizeMB) {
+      return isAuthenticated()
+        && request.resource.contentType.matches('image/.*')
         && request.resource.size < maxSizeMB * 1024 * 1024;
     }
 
-    function canUploadImage(maxSizeMB) {
-      return isAuthenticated() && isImage() && isValidSize(maxSizeMB);
-    }
-
-    // ============================================
-    // STORAGE PATH RULES
-    // ============================================
-
-    // 1. USER PROFILES & AVATARS
-    // Path: /users/{userId}/avatar.jpg or /users/{userId}/profile/*
-    // - Anyone can read profile pictures (for displaying seller info)
-    // - Authenticated app users can upload/update profile photos
-    // - Max 5MB for profile pictures
+    // Profile photos: /users/{userId}/profile.jpg
     match /users/{userId}/{allPaths=**} {
       allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(5);
-      allow delete: if isAuthenticated();
+      allow create, update: if canUploadImage(5) && request.auth.uid == userId;
+      allow delete: if isAuthenticated() && request.auth.uid == userId;
     }
 
-    // Legacy path: /profile_pictures/{userId}/*
-    match /profile_pictures/{userId}/{allPaths=**} {
-      allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(5);
-      allow delete: if isAuthenticated();
-    }
-
-    // 2. ITEM IMAGES & PRODUCT LISTINGS
-    // Path: /items/{itemId}/* or /item_images/{itemId}/*
-    // - Anyone can read item images (for browsing marketplace)
-    // - Any authenticated user can upload (validation happens in Firestore)
-    // - Max 10MB per image (allows for high-quality photos)
-    // - Must be image files only
+    // Listing photos: /items/{itemId}/img_N.jpg
+    // Uploaded before the item document exists, so a new id is open to any
+    // signed-in user; once the document exists only its seller may write.
+    // Uses cross-service rules (Storage reading Firestore).
     match /items/{itemId}/{allPaths=**} {
+      function item() {
+        return /databases/(default)/documents/items/$(itemId);
+      }
+
       allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(10);
-      allow delete: if isAuthenticated();
+      allow create, update: if canUploadImage(10)
+        && (!firestore.exists(item())
+          || firestore.get(item()).data.sellerId == request.auth.uid);
+      allow delete: if isAuthenticated()
+        && firestore.get(item()).data.sellerId == request.auth.uid;
     }
 
-    // Legacy path: /item_images/{itemId}/*
-    match /item_images/{itemId}/{allPaths=**} {
-      allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(10);
-      allow delete: if isAuthenticated();
-    }
-
-    // 3. THUMBNAILS
-    // Path: /thumbnails/{itemId}/*
-    // - Optimized smaller images for feed display
-    // - Same access rules as item images
-    // - Max 2MB for thumbnails
-    match /thumbnails/{itemId}/{allPaths=**} {
-      allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(2);
-      allow delete: if isAuthenticated();
-    }
-
-    // 4. TRANSACTION/MEETUP PHOTOS (Optional Future Feature)
-    // Path: /transactions/{transactionId}/*
-    // - For proof of meetup/completion photos
-    // - Only transaction participants can access
-    // - Max 5MB per photo
-    match /transactions/{transactionId}/{allPaths=**} {
-      allow read: if isAuthenticated(); // Can be restricted further with Firestore check
-      allow create, update: if canUploadImage(5);
-      allow delete: if isAuthenticated();
-    }
-
-    // 5. CHAT IMAGES AND RECEIPTS
-    // Path: /chat/{roomId}/* and /chats/{roomId}/*
-    // - Only authenticated users can read/write
-    // - Max 5MB per chat image (compressed JPEG receipts)
-    // - Delete is allowed separately so "delete chat" can clear storage assets
-    //   without requiring upload metadata like request.resource.contentType.
+    // Chat images (/chats/...) and receipts (/chat/...). The room id is
+    // itemId, buyerId and sellerId joined by "_", so it names the participants.
+    // No Firestore lookup: "delete chat" removes files after the room is gone.
     match /chat/{roomId}/{allPaths=**} {
-      allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(5);
-      allow delete: if isAuthenticated();
+      allow read, delete: if isAuthenticated()
+        && request.auth.uid in roomId.split('_');
+      allow create, update: if canUploadImage(5)
+        && request.auth.uid in roomId.split('_');
     }
 
     match /chats/{roomId}/{allPaths=**} {
-      allow read: if isAuthenticated();
-      allow create, update: if canUploadImage(5);
-      allow delete: if isAuthenticated();
+      allow read, delete: if isAuthenticated()
+        && request.auth.uid in roomId.split('_');
+      allow create, update: if canUploadImage(5)
+        && request.auth.uid in roomId.split('_');
     }
 
-    // 6. DEFAULT DENY RULE
-    // - Block access to any paths not explicitly allowed above
+    // Everything else is denied.
     match /{allPaths=**} {
       allow read, write: if false;
     }

@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../constants/app_defaults.dart';
 import 'fcm_service.dart';
 import 'subscription_service.dart';
+import 'trust_score_service.dart';
 
 class AuthService {
   AuthService._();
@@ -83,6 +86,9 @@ class AuthService {
       try {
         await SubscriptionService.instance.checkExpiry();
       } catch (_) {}
+
+      // Only the owner can count their transactions, so refresh them here.
+      unawaited(TrustScoreService.instance.recalculateForUser(cred.user!.uid));
 
       return null;
     } catch (e) {

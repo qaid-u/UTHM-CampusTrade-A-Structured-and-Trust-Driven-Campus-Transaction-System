@@ -564,6 +564,13 @@ class _TransactionHistoryScreenState extends State<TransactionHistoryScreen>
     final roomByTransaction = await FirebaseFirestore.instance
         .collection('chatRooms')
         .where('transactionId', isEqualTo: tx.id)
+        // Rules only allow listing the caller's own rooms.
+        .where(
+          AuthService.instance.currentUser!.uid == tx.buyerId
+              ? 'buyerId'
+              : 'sellerId',
+          isEqualTo: AuthService.instance.currentUser!.uid,
+        )
         .limit(1)
         .get()
         .timeout(const Duration(seconds: 5));

@@ -67,7 +67,19 @@ ios/Runner/GoogleService-Info.plist
 
 Do not commit private Firebase config files if your project policy excludes them.
 
+### Google Maps key (`android/local.properties`)
+
+`android/local.properties` is not committed. Flutter creates it with the SDK paths on the first build; add your Maps key to it:
+
+```properties
+MAPS_API_KEY=your-google-maps-api-key
+```
+
+Without the entry the app still builds, but maps do not load.
+
 ## 6. Deploy Firebase Rules
+
+The Storage rules read Firestore to check who owns a listing. On the first deploy, accept the Firebase CLI prompt to grant that permission.
 
 Install Firebase CLI if needed:
 

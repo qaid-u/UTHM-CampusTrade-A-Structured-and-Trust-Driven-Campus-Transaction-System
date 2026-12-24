@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 class TrustScoreService {
@@ -15,14 +16,27 @@ class TrustScoreService {
   /// - 20% Cancellation performance score ((totalTx - cancelledByUser) / totalTx * 20)
   ///
   /// If no transactions exist, cancellation score is 0 (no track record).
+  ///
+  /// Another user's transactions are not readable, so for them the counts
+  /// they last saved are reused and only review-derived fields are written.
   Future<void> recalculateForUser(String userId) async {
     try {
+      final isSelf = FirebaseAuth.instance.currentUser?.uid == userId;
+      final userRef = _firestore.collection('users').doc(userId);
+      final stored = isSelf
+          ? const <String, dynamic>{}
+          : (await userRef.get()).data() ?? const <String, dynamic>{};
+      Future<int> count(String field, Future<int> Function(String) query) =>
+          isSelf
+          ? query(userId)
+          : Future.value((stored[field] as num?)?.toInt() ?? 0);
+
       // Run all aggregation queries in parallel
       final results = await Future.wait([
         _aggregateRating(userId),
-        _countCompletedTransactions(userId),
-        _countTotalTransactions(userId),
-        _countCancelledByUser(userId),
+        count('completedTransactions', _countCompletedTransactions),
+        count('totalTransactions', _countTotalTransactions),
+        count('cancelledTransactions', _countCancelledByUser),
         _countTotalReviews(userId),
       ]);
 
@@ -50,12 +64,11 @@ class TrustScoreService {
           (avgRating * 10).roundToDouble() / 10;
 
       // Batch update user document with all aggregated metrics
-      final userRef = _firestore.collection('users').doc(userId);
       await userRef.update({
         'rating': roundedAvgRating,
-        'completedTransactions': completedTx,
-        'totalTransactions': totalTx,
-        'cancelledTransactions': cancelledByUser,
+        if (isSelf) 'completedTransactions': completedTx,
+        if (isSelf) 'totalTransactions': totalTx,
+        if (isSelf) 'cancelledTransactions': cancelledByUser,
         'totalReviews': totalReviews,
         'trustScore': roundedScore,
         'updatedAt': FieldValue.serverTimestamp(),
@@ -74,96 +87,71 @@ class TrustScoreService {
 
   /// Aggregates average rating from all reviews received by this user.
   Future<double> _aggregateRating(String userId) async {
-    try {
-      final snapshot = await _firestore
-          .collection('reviews')
-          .where('revieweeId', isEqualTo: userId)
-          .get()
-          .timeout(const Duration(seconds: 5));
+    final snapshot = await _firestore
+        .collection('reviews')
+        .where('revieweeId', isEqualTo: userId)
+        .get()
+        .timeout(const Duration(seconds: 5));
 
-      if (snapshot.docs.isEmpty) return 0.0;
+    if (snapshot.docs.isEmpty) return 0.0;
 
-      double sum = 0;
-      for (final doc in snapshot.docs) {
-        final rating = (doc.data()['rating'] ?? 0).toDouble();
-        sum += rating;
-      }
-
-      return sum / snapshot.docs.length;
-    } catch (e) {
-      debugPrint('TrustScoreService._aggregateRating error: $e');
-      return 0.0;
+    double sum = 0;
+    for (final doc in snapshot.docs) {
+      final rating = (doc.data()['rating'] ?? 0).toDouble();
+      sum += rating;
     }
+
+    return sum / snapshot.docs.length;
   }
 
   /// Counts completed transactions where the user participated.
   Future<int> _countCompletedTransactions(String userId) async {
-    try {
-      final snapshot = await _firestore
-          .collection('transactions')
-          .where('participants', arrayContains: userId)
-          .where('status', isEqualTo: 'completed')
-          .count()
-          .get()
-          .timeout(const Duration(seconds: 5));
+    final snapshot = await _firestore
+        .collection('transactions')
+        .where('participants', arrayContains: userId)
+        .where('status', isEqualTo: 'completed')
+        .count()
+        .get()
+        .timeout(const Duration(seconds: 5));
 
-      return snapshot.count ?? 0;
-    } catch (e) {
-      debugPrint('TrustScoreService._countCompletedTransactions error: $e');
-      return 0;
-    }
+    return snapshot.count ?? 0;
   }
 
   /// Counts total transactions where the user participated.
   Future<int> _countTotalTransactions(String userId) async {
-    try {
-      final snapshot = await _firestore
-          .collection('transactions')
-          .where('participants', arrayContains: userId)
-          .count()
-          .get()
-          .timeout(const Duration(seconds: 5));
+    final snapshot = await _firestore
+        .collection('transactions')
+        .where('participants', arrayContains: userId)
+        .count()
+        .get()
+        .timeout(const Duration(seconds: 5));
 
-      return snapshot.count ?? 0;
-    } catch (e) {
-      debugPrint('TrustScoreService._countTotalTransactions error: $e');
-      return 0;
-    }
+    return snapshot.count ?? 0;
   }
 
   /// Counts transactions cancelled BY this user (cancelledBy field matches userId).
   Future<int> _countCancelledByUser(String userId) async {
-    try {
-      final snapshot = await _firestore
-          .collection('transactions')
-          .where('participants', arrayContains: userId)
-          .where('status', isEqualTo: 'cancelled')
-          .where('cancelledBy', isEqualTo: userId)
-          .count()
-          .get()
-          .timeout(const Duration(seconds: 5));
+    final snapshot = await _firestore
+        .collection('transactions')
+        .where('participants', arrayContains: userId)
+        .where('status', isEqualTo: 'cancelled')
+        .where('cancelledBy', isEqualTo: userId)
+        .count()
+        .get()
+        .timeout(const Duration(seconds: 5));
 
-      return snapshot.count ?? 0;
-    } catch (e) {
-      debugPrint('TrustScoreService._countCancelledByUser error: $e');
-      return 0;
-    }
+    return snapshot.count ?? 0;
   }
 
   /// Counts total reviews received by this user.
   Future<int> _countTotalReviews(String userId) async {
-    try {
-      final snapshot = await _firestore
-          .collection('reviews')
-          .where('revieweeId', isEqualTo: userId)
-          .count()
-          .get()
-          .timeout(const Duration(seconds: 5));
+    final snapshot = await _firestore
+        .collection('reviews')
+        .where('revieweeId', isEqualTo: userId)
+        .count()
+        .get()
+        .timeout(const Duration(seconds: 5));
 
-      return snapshot.count ?? 0;
-    } catch (e) {
-      debugPrint('TrustScoreService._countTotalReviews error: $e');
-      return 0;
-    }
+    return snapshot.count ?? 0;
   }
 }

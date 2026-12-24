@@ -177,6 +177,8 @@ class TransactionService {
         .collection('offers')
         .where('itemId', isEqualTo: itemId)
         .where('status', isEqualTo: 'pending')
+        // Rules only allow listing the caller's own offers.
+        .where('sellerId', isEqualTo: actionUserId)
         .get();
 
     // Parallel fetch of other offers' messages
@@ -272,7 +274,12 @@ class TransactionService {
       'updatedAt': FieldValue.serverTimestamp(),
     });
 
-    // 7. Reject competing offers and update their messages/rooms
+    // Commit the acceptance first
+    await batch.commit();
+
+    // 7. Reject competing offers and update their messages/rooms.
+    // One batch per offer: each room costs a rule lookup, and Firestore caps a
+    // batch at 20, so a single batch would fail on a popular item.
     final List<Future<void>> notifyTasks = [];
     for (final item in rejectionData) {
       final otherOfferDoc =
@@ -281,15 +288,17 @@ class TransactionService {
       final otherMsgDoc =
           item['messageDoc'] as DocumentSnapshot<Map<String, dynamic>>?;
 
+      final rejection = firestore.batch();
+
       // Reject offer doc
-      batch.update(otherOfferDoc.reference, {
+      rejection.update(otherOfferDoc.reference, {
         'status': 'rejected',
         'updatedAt': FieldValue.serverTimestamp(),
       });
 
       // Update offer message card status
       if (otherMsgDoc != null) {
-        batch.update(otherMsgDoc.reference, {'offerStatus': 'rejected'});
+        rejection.update(otherMsgDoc.reference, {'offerStatus': 'rejected'});
       }
 
       // Add system message
@@ -305,16 +314,24 @@ class TransactionService {
         text: 'Offer rejected: Item sold to another buyer.',
         createdAt: DateTime.now(),
       );
-      batch.set(otherMsgRef, otherMsg.toFirestore());
+      rejection.set(otherMsgRef, otherMsg.toFirestore());
 
       // Update chatRoom metadata
       final otherRoomRef = firestore.collection('chatRooms').doc(otherRoomId);
-      batch.update(otherRoomRef, {
+      rejection.update(otherRoomRef, {
         'lastMessage': 'Offer rejected: Item sold to another buyer.',
         'lastMessageType': 'system',
         'lastSenderId': actionUserId,
         'updatedAt': FieldValue.serverTimestamp(),
       });
+
+      // The sale already stands, so one failed rejection must not abort it.
+      try {
+        await rejection.commit();
+      } catch (e) {
+        debugPrint('[TransactionService] Rejecting a competing offer failed: $e');
+        continue;
+      }
 
       // Notify users
       final otherBuyerId = otherOfferDoc.data()['buyerId'] as String?;
@@ -325,17 +342,15 @@ class TransactionService {
             title: "Offer Rejected",
             body: "Your offer for $itemTitle was rejected.",
             type: 'offer_rejected',
-            relatedId: offerId,
+            // Their own offer: rules require sender and recipient to share it.
+            relatedId: otherOfferDoc.id,
             relatedType: 'transaction',
             route: 'transaction',
-            transactionId: offerId,
+            transactionId: otherOfferDoc.id,
           ),
         );
       }
     }
-
-    // Commit atomic write batch
-    await batch.commit();
 
     // Trigger notification tasks (isolated — failures do NOT break transaction)
     try {
@@ -399,9 +414,16 @@ class TransactionService {
     // Sync to Item
     final itemRef = _firestore.collection('items').doc(itemId);
     if (status == TransactionStatus.completed) {
-      batch.update(itemRef, {'status': 'completed'});
+      // transactionId lets the rules verify a buyer's item update.
+      batch.update(itemRef, {
+        'status': 'completed',
+        'transactionId': transactionId,
+      });
     } else if (status == TransactionStatus.cancelled) {
-      batch.update(itemRef, {'status': 'available'});
+      batch.update(itemRef, {
+        'status': 'available',
+        'transactionId': transactionId,
+      });
     } else if (status == TransactionStatus.accepted) {
       batch.update(itemRef, {'status': 'sold'});
     }
