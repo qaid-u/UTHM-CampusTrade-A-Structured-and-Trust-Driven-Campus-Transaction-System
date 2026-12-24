@@ -180,8 +180,8 @@ const suggest = (u) => txUpd(u, {
   meetupLocation: 'Library', meetupLatitude: 1.85, meetupLongitude: 103.08,
   buyerMeetupConfirmed: u === B, sellerMeetupConfirmed: u !== B,
 });
-const confirm = (u) => runTransaction(db(u), async (t) => {
-  const r = doc(db(u), 'transactions', 'o1');
+const confirm = (u, d = db(u)) => runTransaction(d, async (t) => {
+  const r = doc(d, 'transactions', 'o1');
   const x = (await t.get(r)).data();
   const buyer = u === x.buyerId || x.buyerMeetupConfirmed;
   const seller = u !== x.buyerId || x.sellerMeetupConfirmed;
