@@ -23,3 +23,7 @@ macos/Pods/
 # Logs and temporary files
 *.log
 *.tmp
+
+# Rules tests
+rules-test/node_modules/
+*-debug.log
